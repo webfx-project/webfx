@@ -181,25 +181,31 @@ public abstract class HtmlSVGShapePeer
 
     @Override
     public void updateAllNodeTransforms(List<Transform> allNodeTransforms) {
-        // We need to consider the possible shifted position of the BBox when applying the transforms
-        double tx = getBBox().x, ty = bBox.y;
-        if (tx != 0 || ty != 0) {
-            // Note: EnzoClocks is a good demo to check this code (see if the needles are correctly positioned)
-            List<Transform> forSvgTransforms = new ArrayList<>(allNodeTransforms.size() + 2);
-            boolean hasTransformsOtherThanTranslate = false;
-            // Translating the BBox to (0, 0) before applying other transforms
-            forSvgTransforms.add(new Translate(-tx, -ty));
-            // Applying all other transforms
-            for (Transform transform : allNodeTransforms) {
-                hasTransformsOtherThanTranslate = hasTransformsOtherThanTranslate || !(transform instanceof Translate);
-                forSvgTransforms.add(transform);
+        // The shifted position of the BBox only matters for transforms other than translations (rotate, scale...):
+        // pure translations (ex: layoutX/layoutY) are applied as they are. So we check this first, because getBBox()
+        // forces a synchronous layout of the whole document when it is dirty, which is very slow when many shapes are
+        // updated in the same animation frame (ex: 1,000 shapes => several seconds).
+        boolean hasTransformsOtherThanTranslate = false;
+        for (Transform transform : allNodeTransforms) {
+            if (!(transform instanceof Translate)) {
+                hasTransformsOtherThanTranslate = true;
+                break;
             }
-            if (hasTransformsOtherThanTranslate) { // No need to do that double translation if there is no transforms, or they are just all translations
+        }
+        if (hasTransformsOtherThanTranslate) {
+            // We need to consider the possible shifted position of the BBox when applying the transforms
+            double tx = getBBox().x, ty = bBox.y;
+            if (tx != 0 || ty != 0) {
+                // Note: EnzoClocks is a good demo to check this code (see if the needles are correctly positioned)
+                List<Transform> forSvgTransforms = new ArrayList<>(allNodeTransforms.size() + 2);
+                // Translating the BBox to (0, 0) before applying other transforms
+                forSvgTransforms.add(new Translate(-tx, -ty));
+                // Applying all other transforms
+                forSvgTransforms.addAll(allNodeTransforms);
                 // Finally translating the BBox back to its original position
                 forSvgTransforms.add(new Translate(tx, ty));
                 allNodeTransforms = forSvgTransforms;
             }
-
         }
         super.updateAllNodeTransforms(allNodeTransforms);
     }
