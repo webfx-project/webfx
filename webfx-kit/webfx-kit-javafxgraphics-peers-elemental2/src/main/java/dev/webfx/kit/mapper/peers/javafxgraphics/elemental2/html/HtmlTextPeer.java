@@ -14,6 +14,7 @@ import elemental2.dom.CSSProperties;
 import elemental2.dom.CSSStyleDeclaration;
 import elemental2.dom.HTMLElement;
 import javafx.collections.ObservableMap;
+import javafx.geometry.Bounds;
 import javafx.geometry.VPos;
 import javafx.scene.effect.DropShadow;
 import javafx.scene.effect.Effect;
@@ -115,18 +116,41 @@ public final class HtmlTextPeer
 
     private Runnable scheduledRunnable;
     private boolean scheduledSizeChanged;
+    private boolean scheduledSizeCheck;
+    private Bounds lastNotifiedLayoutBounds;
 
     private void updateYInAnimationFrame(boolean sizeChanged) {
+        updateYInAnimationFrame(sizeChanged, false);
+    }
+
+    /**
+     * @param sizeChanged true if the size of the text has certainly changed (ex: new text or font) => the node is
+     *                    notified (which requests a new layout pass)
+     * @param sizeCheck   true if the size may have changed (ex: new wrapping width) => the node is notified only if the
+     *                    layout bounds are different from the last notified ones. Otherwise, a wrapping width set by the
+     *                    layout would request a new layout pass, which would set the wrapping width again, and so on.
+     */
+    private void updateYInAnimationFrame(boolean sizeChanged, boolean sizeCheck) {
         if (sizeChanged)
             scheduledSizeChanged = true;
+        if (sizeCheck)
+            scheduledSizeCheck = true;
         if (scheduledRunnable == null) {
             scheduledRunnable = () -> {
                 updateY(getNode().getY());
-                if (scheduledSizeChanged) {
-                    if (sizeChangedCallback != null)
+                if (sizeChangedCallback != null) {
+                    if (scheduledSizeChanged) {
                         sizeChangedCallback.run();
-                    scheduledSizeChanged = false;
+                        lastNotifiedLayoutBounds = getLayoutBounds();
+                    } else if (scheduledSizeCheck) {
+                        Bounds layoutBounds = getLayoutBounds();
+                        if (!layoutBounds.equals(lastNotifiedLayoutBounds)) {
+                            sizeChangedCallback.run();
+                            lastNotifiedLayoutBounds = layoutBounds;
+                        }
+                    }
                 }
+                scheduledSizeChanged = scheduledSizeCheck = false;
                 scheduledRunnable = null;
             };
             UiScheduler.schedulePropertyChangeInAnimationFrame(scheduledRunnable);
@@ -176,11 +200,18 @@ public final class HtmlTextPeer
         style.maxWidth = isWrapping ? CSSProperties.MaxWidthUnionType.of(toPx(wrappingWidth)) : null;
         // Mapping the wrapping mode using the HTML white-space style attribute
         style.whiteSpace = isWrapping ? "pre-wrap" : "pre";
-        // Clearing the measurement cache because HTML attributes have changed
-        clearCache();
-        // An update of Y may be necessary (to consider textOrigin)
+        // The measurement caches are per wrapping width (see getCache()), so a change of the wrapping width alone
+        // doesn't require clearing them. A change of the line spacing does (it changes the line height).
+        boolean lineSpacingChanged = lineSpacing != cachesLineSpacing;
+        if (lineSpacingChanged) {
+            clearCache();
+            cachesLineSpacing = lineSpacing;
+        }
+        // An update of Y may be necessary (to consider textOrigin). Regarding the size: when only the wrapping width
+        // has changed (typically set by the layout, which already measured the text with this width), the size of
+        // the text is notified only if it really changed (see updateYInAnimationFrame()).
         if (!isMeasureOnly)
-            updateYInAnimationFrame(true);
+            updateYInAnimationFrame(lineSpacingChanged, true);
     }
 
     @Override
@@ -252,10 +283,47 @@ public final class HtmlTextPeer
         return measure;
     }
 
-    private final MeasurableCache cache = new MeasurableCache();
+    // One measurement cache per wrapping width. LabeledSkinBase temporarily sets the wrapping width of the text to
+    // measure it (see measureText()), and layouts then set the final one. With a single cache cleared on each wrapping
+    // width change, each layout pass would measure all texts again through the DOM, each measurement forcing a
+    // synchronous layout of the document (=> several seconds for a few hundred wrapped labels). The HTML attributes
+    // that depend on the wrapping width (max-width, white-space, line-height) are the same for the same wrapping width,
+    // so the sizes measured for one wrapping width stay valid when switching to another one and back.
+    private static final int WRAPPING_CACHES = 4;
+    private final double[] cacheWrappingWidths = new double[WRAPPING_CACHES];
+    private final MeasurableCache[] caches = new MeasurableCache[WRAPPING_CACHES];
+    private int cacheCount, cacheNext;
+    private double cachesLineSpacing;
+
     @Override
     public MeasurableCache getCache() {
-        return cache;
+        N node = getNode();
+        double wrappingWidth = node == null ? 0 : node.getWrappingWidth();
+        for (int i = 0; i < cacheCount; i++) {
+            if (cacheWrappingWidths[i] == wrappingWidth)
+                return caches[i];
+        }
+        int index;
+        if (cacheCount < WRAPPING_CACHES)
+            index = cacheCount++;
+        else { // All caches used => reusing the oldest one
+            index = cacheNext;
+            cacheNext = (cacheNext + 1) % WRAPPING_CACHES;
+        }
+        cacheWrappingWidths[index] = wrappingWidth;
+        if (caches[index] == null)
+            caches[index] = new MeasurableCache();
+        else
+            caches[index].clearCache();
+        return caches[index];
+    }
+
+    @Override
+    public void clearCache() {
+        // Called when something else than the wrapping width has changed (text, font, alignment, stroke, CSS...) =>
+        // clearing the caches of all wrapping widths
+        for (int i = 0; i < cacheCount; i++)
+            caches[i].clearCache();
     }
 
 }
